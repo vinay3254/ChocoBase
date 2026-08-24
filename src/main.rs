@@ -41,12 +41,18 @@ async fn main() -> ExitCode {
                 },
             };
 
-            println!("⚡ ChocoBase Server running on http://{addr}");
+            let display_host = if addr.ip().is_unspecified() {
+                format!("127.0.0.1:{}", addr.port())
+            } else {
+                addr.to_string()
+            };
+
+            println!("⚡ ChocoBase Server running on http://{display_host}");
             println!("📂 Database file: {db_file}");
-            println!("🚀 REST Gateway: http://{addr}/rest/v1");
-            println!("📊 Health Check: http://{addr}/healthz");
-            println!("📈 Metrics Exporter: http://{addr}/metrics");
-            println!("🖥️  Studio Dashboard: http://{addr}/");
+            println!("🚀 REST Gateway: http://{display_host}/rest/v1");
+            println!("📊 Health Check: http://{display_host}/healthz");
+            println!("📈 Metrics Exporter: http://{display_host}/metrics");
+            println!("🖥️  Studio Dashboard: http://localhost:{}/", addr.port());
             println!("Press Ctrl+C to stop.");
 
             let (server, _bound_addr) = match HttpServer::bind(addr, shared_db.clone()).await {
