@@ -65,9 +65,9 @@ async fn test_control_plane_fleet_and_tenant_lifecycle() {
     // 2. Create Projects under Organization
     let project = cp.create_project(&org.id, "Staging App", "eu-central-1").unwrap();
     assert!(project.id.starts_with("prj_"));
-    assert_eq!(project.name, "Staging App");
-    assert_eq!(project.status, ProjectStatus::Active);
-    assert_eq!(project.quota.max_storage_mb, 1024);
+    assert_eq!(project.quota.max_storage_mb, dbengine::control_plane::BillingTier::Free.quota().max_storage_mb);
+    let upgraded = cp.update_project_tier(&project.id, dbengine::control_plane::BillingTier::Pro).unwrap();
+    assert_eq!(upgraded.quota.max_storage_mb, 8192);
 
     // 3. Pause & Resume Project
     let paused = cp.pause_project(&project.id).unwrap();
@@ -137,7 +137,7 @@ async fn test_http_control_plane_and_schema_endpoints() {
     assert_eq!(code, 200);
     assert!(!prj_list["projects"].as_array().unwrap().is_empty());
 
-    // 3. Test Dynamic Image Transformation API
+    // 3. Test Dynamic Image Transformation API: unsupported transform returns 501
     let (code, img_res) = send_http_req(
         bound_addr,
         "GET",
@@ -146,7 +146,6 @@ async fn test_http_control_plane_and_schema_endpoints() {
         "",
     )
     .await;
-    assert_eq!(code, 200);
-    assert_eq!(img_res["status"], "transformed");
-    assert_eq!(img_res["transform"]["format"], "webp");
+    assert_eq!(code, 501);
+    assert_eq!(img_res["code"], "image_transformation_unsupported");
 }

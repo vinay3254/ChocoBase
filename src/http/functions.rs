@@ -18,10 +18,19 @@ pub async fn handle_functions_request(
     let subpath = path
         .strip_prefix("/v1/functions/v1")
         .or_else(|| path.strip_prefix("/functions/v1"))
+        .or_else(|| path.strip_prefix("/v1/functions"))
+        .or_else(|| path.strip_prefix("/functions"))
         .unwrap_or(path);
 
     if (subpath.is_empty() || subpath == "/") && method == "GET" {
-        let list = registry.list();
+        let mut list = registry.list();
+        if !ctx.is_admin {
+            for item in &mut list {
+                for (_, val) in item.env.iter_mut() {
+                    *val = "[REDACTED]".to_string();
+                }
+            }
+        }
         return (200, "OK", serde_json::json!(list));
     }
 
@@ -98,7 +107,7 @@ pub async fn handle_functions_request(
             created_at: now,
         };
 
-        match registry.deploy(meta.clone(), script) {
+        match registry.deploy_and_persist(meta.clone(), script, db) {
             Ok(_) => (
                 201,
                 "Created",
@@ -112,6 +121,49 @@ pub async fn handle_functions_request(
                 "Bad Request",
                 serde_json::json!({ "error": e.to_string() }),
             ),
+        }
+    } else if method == "DELETE" {
+        if !ctx.is_admin {
+            return (
+                403,
+                "Forbidden",
+                serde_json::json!({ "error": "admin privileges required to delete functions" }),
+            );
+        }
+        let func_name = subpath.trim_start_matches('/');
+        match registry.delete_and_persist(func_name, db) {
+            Ok(true) => (
+                200,
+                "OK",
+                serde_json::json!({ "status": "deleted", "name": func_name }),
+            ),
+            Ok(false) => (
+                404,
+                "Not Found",
+                serde_json::json!({ "error": format!("function '{func_name}' not found") }),
+            ),
+            Err(e) => (
+                500,
+                "Internal Server Error",
+                serde_json::json!({ "error": e.to_string() }),
+            ),
+        }
+    } else if method == "GET" && !subpath.is_empty() && subpath != "/" {
+        let func_name = subpath.trim_start_matches('/');
+        if let Some(f) = registry.get(func_name) {
+            let mut meta = f.metadata;
+            if !ctx.is_admin {
+                for (_, val) in meta.env.iter_mut() {
+                    *val = "[REDACTED]".to_string();
+                }
+            }
+            (200, "OK", serde_json::json!(meta))
+        } else {
+            (
+                404,
+                "Not Found",
+                serde_json::json!({ "error": format!("function '{func_name}' not found") }),
+            )
         }
     } else if method == "POST" {
         let func_name = subpath.trim_start_matches('/');

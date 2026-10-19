@@ -399,6 +399,8 @@ pub struct RefreshTokenRecord {
 pub struct RefreshSessionStore {
     tokens: HashMap<String, RefreshTokenRecord>,
     families: HashMap<String, Vec<String>>,
+    deleted_subjects: std::collections::HashSet<i64>,
+    revoked_jtis: std::collections::HashSet<String>,
 }
 
 impl Default for RefreshSessionStore {
@@ -412,6 +414,8 @@ impl RefreshSessionStore {
         Self {
             tokens: HashMap::new(),
             families: HashMap::new(),
+            deleted_subjects: std::collections::HashSet::new(),
+            revoked_jtis: std::collections::HashSet::new(),
         }
     }
 
@@ -523,6 +527,59 @@ impl RefreshSessionStore {
             false
         }
     }
+
+    pub fn revoke_jwt(&mut self, jti: String) {
+        self.revoked_jtis.insert(jti);
+    }
+
+    pub fn is_jwt_revoked(&self, jti: &str) -> bool {
+        self.revoked_jtis.contains(jti)
+    }
+
+    pub fn delete_subject(&mut self, user_id: i64) {
+        self.deleted_subjects.insert(user_id);
+        self.revoke_user(user_id);
+    }
+
+    pub fn is_subject_deleted(&self, user_id: i64) -> bool {
+        self.deleted_subjects.contains(&user_id)
+    }
+
+    pub fn revoke_user(&mut self, user_id: i64) {
+        let mut families_to_remove = Vec::new();
+        for (_, rec) in &mut self.tokens {
+            if rec.user_id == user_id {
+                rec.revoked = true;
+                families_to_remove.push(rec.family_id.clone());
+            }
+        }
+        for f in families_to_remove {
+            self.revoke_family(&f);
+        }
+    }
+
+    pub fn is_user_revoked(&self, user_id: i64) -> bool {
+        self.deleted_subjects.contains(&user_id)
+    }
+}
+
+pub fn is_user_revoked(user_id: i64) -> bool {
+    let store = get_session_store().read().unwrap();
+    store.is_subject_deleted(user_id)
+}
+
+pub fn is_subject_revoked(user_id: i64) -> bool {
+    let store = get_session_store().read().unwrap();
+    store.is_subject_deleted(user_id)
+}
+
+pub fn is_jwt_revoked(claims: &SessionClaims) -> bool {
+    if let Some(jti) = &claims.jti {
+        let store = get_session_store().read().unwrap();
+        store.is_jwt_revoked(jti)
+    } else {
+        false
+    }
 }
 
 pub fn issue_refresh_token(user_id: i64, username: &str, role: &str) -> (String, String) {
@@ -538,6 +595,224 @@ pub fn rotate_refresh_token(raw_token: &str) -> Result<(SessionClaims, String)> 
 pub fn revoke_refresh_token(raw_token: &str) -> bool {
     let mut store = get_session_store().write().unwrap();
     store.revoke_token(raw_token)
+}
+
+pub fn revoke_user_sessions(user_id: i64) {
+    let mut store = get_session_store().write().unwrap();
+    store.revoke_user(user_id);
+}
+
+pub fn ensure_revocation_tables(db: &crate::engine::SharedDatabase) {
+    let sql1 = "CREATE TABLE _revoked_subjects (subject_id INTEGER PRIMARY KEY, revoked_at INTEGER NOT NULL)";
+    let _ = db.execute_with_context(sql1, &ExecutionContext::admin());
+    let sql2 = "CREATE TABLE _revoked_jwt_tokens (jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, revoked_at INTEGER NOT NULL)";
+    let _ = db.execute_with_context(sql2, &ExecutionContext::admin());
+    let sql3 = "CREATE TABLE _refresh_tokens (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, username TEXT NOT NULL, role TEXT NOT NULL, family_id TEXT NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL)";
+    let _ = db.execute_with_context(sql3, &ExecutionContext::admin());
+}
+
+pub fn load_revocation_tables_from_db(db: &crate::engine::SharedDatabase) {
+    ensure_revocation_tables(db);
+    let mut store = get_session_store().write().unwrap();
+    store.deleted_subjects.clear();
+    store.revoked_jtis.clear();
+    store.tokens.clear();
+    store.families.clear();
+
+    if let Ok(crate::engine::ExecResult::Rows { rows, .. }) =
+        db.execute_with_context("SELECT subject_id FROM _revoked_subjects", &ExecutionContext::admin())
+    {
+        for r in rows {
+            if let crate::types::value::Value::Integer(id) = r[0] {
+                store.deleted_subjects.insert(id);
+            }
+        }
+    }
+
+    if let Ok(crate::engine::ExecResult::Rows { rows, .. }) =
+        db.execute_with_context("SELECT jti FROM _revoked_jwt_tokens", &ExecutionContext::admin())
+    {
+        for r in rows {
+            if let crate::types::value::Value::Text(jti) = &r[0] {
+                store.revoked_jtis.insert(jti.clone());
+            }
+        }
+    }
+
+    if let Ok(crate::engine::ExecResult::Rows { rows, .. }) = db.execute_with_context(
+        "SELECT token_hash, user_id, username, role, family_id, expires_at, revoked FROM _refresh_tokens",
+        &ExecutionContext::admin(),
+    ) {
+        for r in rows {
+            let token_hash = match &r[0] {
+                crate::types::value::Value::Text(s) => s.clone(),
+                _ => continue,
+            };
+            let user_id = match r[1] {
+                crate::types::value::Value::Integer(id) => id,
+                _ => continue,
+            };
+            let username = match &r[2] {
+                crate::types::value::Value::Text(s) => s.clone(),
+                _ => continue,
+            };
+            let role = match &r[3] {
+                crate::types::value::Value::Text(s) => s.clone(),
+                _ => continue,
+            };
+            let family_id = match &r[4] {
+                crate::types::value::Value::Text(s) => s.clone(),
+                _ => continue,
+            };
+            let expires_at = match r[5] {
+                crate::types::value::Value::Integer(exp) => exp as u64,
+                _ => continue,
+            };
+            let revoked = match r[6] {
+                crate::types::value::Value::Integer(rev) => rev != 0,
+                _ => continue,
+            };
+
+            store
+                .families
+                .entry(family_id.clone())
+                .or_default()
+                .push(token_hash.clone());
+            store.tokens.insert(
+                token_hash,
+                RefreshTokenRecord {
+                    user_id,
+                    username,
+                    role,
+                    family_id,
+                    expires_at,
+                    revoked,
+                },
+            );
+        }
+    }
+}
+
+pub fn load_revoked_subjects_from_db(db: &crate::engine::SharedDatabase) {
+    load_revocation_tables_from_db(db);
+}
+
+pub fn persist_deleted_subject(db: &crate::engine::SharedDatabase, user_id: i64) {
+    ensure_revocation_tables(db);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let sql = format!("INSERT INTO _revoked_subjects (subject_id, revoked_at) VALUES ({user_id}, {now})");
+    let _ = db.execute_with_context(&sql, &ExecutionContext::admin());
+    let sql_rev = format!("UPDATE _refresh_tokens SET revoked = 1 WHERE user_id = {user_id}");
+    let _ = db.execute_with_context(&sql_rev, &ExecutionContext::admin());
+
+    let mut store = get_session_store().write().unwrap();
+    store.delete_subject(user_id);
+}
+
+pub fn persist_revoked_subject(db: &crate::engine::SharedDatabase, user_id: i64) {
+    persist_deleted_subject(db, user_id);
+}
+
+pub fn persist_revoked_jwt(db: &crate::engine::SharedDatabase, jti: &str, user_id: i64) {
+    ensure_revocation_tables(db);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let safe_jti = jti.replace('\'', "''");
+    let sql = format!("INSERT INTO _revoked_jwt_tokens (jti, user_id, revoked_at) VALUES ('{safe_jti}', {user_id}, {now})");
+    let _ = db.execute_with_context(&sql, &ExecutionContext::admin());
+
+    let mut store = get_session_store().write().unwrap();
+    store.revoke_jwt(jti.to_string());
+}
+
+pub fn persist_issued_refresh_token(
+    db: &crate::engine::SharedDatabase,
+    user_id: i64,
+    username: &str,
+    role: &str,
+) -> (String, String) {
+    ensure_revocation_tables(db);
+    let (raw_token, family_id) = issue_refresh_token(user_id, username, role);
+    let token_hash = hash_token(&raw_token);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expires_at = now + 86400 * 30;
+
+    let safe_username = username.replace('\'', "''");
+    let safe_role = role.replace('\'', "''");
+    let safe_family = family_id.replace('\'', "''");
+    let sql = format!(
+        "INSERT INTO _refresh_tokens (token_hash, user_id, username, role, family_id, expires_at, revoked) VALUES ('{token_hash}', {user_id}, '{safe_username}', '{safe_role}', '{safe_family}', {expires_at}, 0)"
+    );
+    let _ = db.execute_with_context(&sql, &ExecutionContext::admin());
+    (raw_token, family_id)
+}
+
+pub fn persist_rotated_refresh_token(
+    db: &crate::engine::SharedDatabase,
+    raw_token: &str,
+) -> Result<(SessionClaims, String)> {
+    ensure_revocation_tables(db);
+    let old_token_hash = hash_token(raw_token);
+    let (claims, new_raw_token) = rotate_refresh_token(raw_token)?;
+    let new_token_hash = hash_token(&new_raw_token);
+
+    let sql_old = format!("UPDATE _refresh_tokens SET revoked = 1 WHERE token_hash = '{old_token_hash}'");
+    let _ = db.execute_with_context(&sql_old, &ExecutionContext::admin());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let expires_at = now + 86400 * 30;
+    let safe_username = claims.username.replace('\'', "''");
+    let safe_role = claims.role.replace('\'', "''");
+
+    let family_id = {
+        let store = get_session_store().read().unwrap();
+        store.tokens.get(&new_token_hash).map(|r| r.family_id.clone()).unwrap_or_default()
+    };
+    let safe_family = family_id.replace('\'', "''");
+
+    let sql_new = format!(
+        "INSERT INTO _refresh_tokens (token_hash, user_id, username, role, family_id, expires_at, revoked) VALUES ('{new_token_hash}', {}, '{safe_username}', '{safe_role}', '{safe_family}', {expires_at}, 0)",
+        claims.sub
+    );
+    let _ = db.execute_with_context(&sql_new, &ExecutionContext::admin());
+
+    Ok((claims, new_raw_token))
+}
+
+pub fn persist_logout(
+    db: &crate::engine::SharedDatabase,
+    claims: Option<&SessionClaims>,
+    raw_refresh_token: Option<&str>,
+    user_id: Option<i64>,
+) {
+    ensure_revocation_tables(db);
+    if let Some(c) = claims {
+        if let Some(jti) = &c.jti {
+            persist_revoked_jwt(db, jti, c.sub);
+        }
+    }
+    if let Some(rt) = raw_refresh_token {
+        revoke_refresh_token(rt);
+        let h = hash_token(rt);
+        let sql = format!("UPDATE _refresh_tokens SET revoked = 1 WHERE token_hash = '{h}'");
+        let _ = db.execute_with_context(&sql, &ExecutionContext::admin());
+    }
+    if let Some(uid) = user_id {
+        revoke_user_sessions(uid);
+        let sql = format!("UPDATE _refresh_tokens SET revoked = 1 WHERE user_id = {uid}");
+        let _ = db.execute_with_context(&sql, &ExecutionContext::admin());
+    }
 }
 
 fn get_session_store() -> &'static RwLock<RefreshSessionStore> {

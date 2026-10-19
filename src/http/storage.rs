@@ -70,6 +70,88 @@ pub fn verify_download_signature(
     token.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
+#[derive(Debug, PartialEq)]
+pub enum StorageAuthDecision {
+    Allowed,
+    Unauthorized(String),
+    Forbidden(String),
+    BucketNotFound,
+}
+
+pub fn check_object_read_authorization(
+    db: &SharedDatabase,
+    bucket_id: &str,
+    object_key: &str,
+    ctx: &ExecutionContext,
+    query_str: &str,
+) -> StorageAuthDecision {
+    let esc_bucket_id = bucket_id.replace('\'', "''");
+    let bucket_sql = format!("SELECT public FROM _storage_buckets WHERE id = '{esc_bucket_id}'");
+    let is_public_bucket = match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
+        Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+            matches!(&rows[0][0], Value::Boolean(true))
+        }
+        Ok(ExecResult::Rows { rows, .. }) if rows.is_empty() => {
+            return StorageAuthDecision::BucketNotFound;
+        }
+        _ => false,
+    };
+
+    // Check signed token in query string
+    let mut token_opt = None;
+    let mut expires_opt = None;
+    for pair in query_str.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                token_opt = Some(v);
+            } else if k == "expires" {
+                expires_opt = v.parse::<u64>().ok();
+            }
+        }
+    }
+
+    if let (Some(token), Some(expires_at)) = (token_opt, expires_opt) {
+        let secret = crate::auth::jwt_secret();
+        if verify_download_signature(bucket_id, object_key, expires_at, token, &secret) {
+            return StorageAuthDecision::Allowed;
+        } else {
+            return StorageAuthDecision::Unauthorized("invalid or expired signed download token".into());
+        }
+    }
+
+    if is_public_bucket {
+        return StorageAuthDecision::Allowed;
+    }
+
+    if ctx.is_admin {
+        return StorageAuthDecision::Allowed;
+    }
+
+    if !ctx.is_authenticated() {
+        return StorageAuthDecision::Unauthorized("access denied to private object: authentication required".into());
+    }
+
+    let obj_id = format!("{bucket_id}/{object_key}");
+    let owner_opt = get_object_owner(db, &obj_id);
+    match (owner_opt, ctx.user_id) {
+        (Some(Some(owner_id)), Some(caller_id)) if owner_id == caller_id => StorageAuthDecision::Allowed,
+        (Some(Some(_)), _) => {
+            StorageAuthDecision::Forbidden("access denied to private object owned by another user".into())
+        }
+        (Some(None), _) => {
+            StorageAuthDecision::Forbidden("access denied to unowned private object".into())
+        }
+        (None, _) => {
+            let file_path = get_storage_root().join(bucket_id).join(object_key);
+            if file_path.exists() {
+                StorageAuthDecision::Forbidden("access denied to private object".into())
+            } else {
+                StorageAuthDecision::Allowed
+            }
+        }
+    }
+}
+
 fn get_object_owner(db: &SharedDatabase, obj_id: &str) -> Option<Option<i64>> {
     let esc_id = obj_id.replace('\'', "''");
     let sql = format!("SELECT owner_id FROM _storage_objects WHERE id = '{esc_id}'");
@@ -92,7 +174,7 @@ pub async fn handle_storage_request(
     method: &str,
     path: &str,
     query_str: &str,
-    body: &str,
+    body_bytes: &[u8],
     ctx: &ExecutionContext,
     range_header: Option<&str>,
 ) -> (
@@ -114,11 +196,48 @@ pub async fn handle_storage_request(
 
             match method {
                 "PUT" => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let esc_bucket_id = bucket_id.replace('\'', "''");
+                    let bucket_sql = format!("SELECT public FROM _storage_buckets WHERE id = '{esc_bucket_id}'");
+                    let is_public_bucket = match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
+                        Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+                            matches!(&rows[0][0], Value::Boolean(true))
+                        }
+                        _ => {
+                            // Auto-create S3 gateway bucket as public
+                            let insert_bucket_sql = format!("INSERT INTO _storage_buckets (id, name, public, created_at) VALUES ('{esc_bucket_id}', '{esc_bucket_id}', TRUE, {now})");
+                            let _ = db.execute_with_context(&insert_bucket_sql, &ExecutionContext::admin());
+                            true
+                        }
+                    };
+                    if !is_public_bucket && !ctx.is_admin && !ctx.is_authenticated() {
+                        return (
+                            401,
+                            "Unauthorized",
+                            serde_json::json!({ "error": "authentication required to write to private bucket" }),
+                            None,
+                        );
+                    }
+                    let owner_opt = get_object_owner(db, &obj_id);
+                    if let Some(Some(existing_owner)) = owner_opt {
+                        if !ctx.is_admin && ctx.user_id != Some(existing_owner) {
+                            return (
+                                403,
+                                "Forbidden",
+                                serde_json::json!({ "error": "cannot overwrite object owned by another user" }),
+                                None,
+                            );
+                        }
+                    }
+
                     let file_path = get_storage_root().join(&bucket_id).join(&object_key);
                     if let Some(parent) = file_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let bytes = body.as_bytes();
+                    let bytes = body_bytes;
                     if fs::write(&file_path, bytes).is_err() {
                         return (
                             500,
@@ -131,14 +250,13 @@ pub async fn handle_storage_request(
                     hasher.update(bytes);
                     let etag = format!("\"{:x}\"", hasher.finalize());
                     let size_bytes = bytes.len() as i64;
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
                     let esc_obj_id = obj_id.replace('\'', "''");
-                    let esc_bucket_id = bucket_id.replace('\'', "''");
                     let esc_obj_key = object_key.replace('\'', "''");
-                    let insert_sql = format!("INSERT INTO _storage_objects (id, bucket_id, name, owner_id, content_type, size_bytes, metadata, created_at, updated_at) VALUES ('{esc_obj_id}', '{esc_bucket_id}', '{esc_obj_key}', NULL, 'application/octet-stream', {size_bytes}, '{{}}', {now}, {now})");
+                    let owner_str = match ctx.user_id {
+                        Some(uid) => uid.to_string(),
+                        None => "NULL".to_string(),
+                    };
+                    let insert_sql = format!("INSERT INTO _storage_objects (id, bucket_id, name, owner_id, content_type, size_bytes, metadata, created_at, updated_at) VALUES ('{esc_obj_id}', '{esc_bucket_id}', '{esc_obj_key}', {owner_str}, 'application/octet-stream', {size_bytes}, '{{}}', {now}, {now})");
                     let _ = db.execute_with_context(&insert_sql, &ExecutionContext::admin());
                     return (
                         200,
@@ -148,6 +266,19 @@ pub async fn handle_storage_request(
                     );
                 }
                 "GET" => {
+                    match check_object_read_authorization(db, &bucket_id, &object_key, ctx, query_str) {
+                        StorageAuthDecision::Allowed => {},
+                        StorageAuthDecision::Unauthorized(msg) => {
+                            return (401, "Unauthorized", serde_json::json!({ "error": msg }), None);
+                        }
+                        StorageAuthDecision::Forbidden(msg) => {
+                            return (403, "Forbidden", serde_json::json!({ "error": msg }), None);
+                        }
+                        StorageAuthDecision::BucketNotFound => {
+                            return (404, "Not Found", serde_json::json!({ "error": "NoSuchBucket" }), None);
+                        }
+                    }
+
                     let file_path = get_storage_root().join(&bucket_id).join(&object_key);
                     if file_path.exists() {
                         if let Ok(bytes) = fs::read(&file_path) {
@@ -202,6 +333,24 @@ pub async fn handle_storage_request(
                     );
                 }
                 "DELETE" => {
+                    let esc_bucket_id = bucket_id.replace('\'', "''");
+                    let bucket_sql = format!("SELECT public FROM _storage_buckets WHERE id = '{esc_bucket_id}'");
+                    let is_public_bucket = match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
+                        Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+                            matches!(&rows[0][0], Value::Boolean(true))
+                        }
+                        _ => false,
+                    };
+                    let owner_opt = get_object_owner(db, &obj_id);
+                    let is_owner = match (owner_opt, ctx.user_id) {
+                        (Some(Some(owner_id)), Some(caller_id)) => owner_id == caller_id,
+                        (Some(None), _) if is_public_bucket => true,
+                        _ => false,
+                    };
+                    if !ctx.is_admin && !is_owner {
+                        return (403, "Forbidden", serde_json::json!({ "error": "cannot delete object owned by another user" }), None);
+                    }
+
                     let file_path = get_storage_root().join(&bucket_id).join(&object_key);
                     let _ = fs::remove_file(file_path);
                     let esc_obj_id = obj_id.replace('\'', "''");
@@ -268,41 +417,10 @@ pub async fn handle_storage_request(
         );
     }
 
-    if let Some(render_sub) = subpath.strip_prefix("/render/image/") {
-        let clean = render_sub.trim_start_matches('/');
-        let parts: Vec<&str> = clean.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            let bucket = parts[0];
-            let object_path = parts[1];
-            return (
-                200,
-                "OK",
-                serde_json::json!({
-                    "status": "transformed",
-                    "bucket": bucket,
-                    "object_path": object_path,
-                    "transform": {
-                        "format": "webp",
-                        "quality": 80,
-                        "cache_status": "hit"
-                    }
-                }),
-                None,
-            );
-        } else {
-            return (
-                400,
-                "Bad Request",
-                serde_json::json!({ "error": "invalid image render path" }),
-                None,
-            );
-        }
-    }
-
     if let Some(resumable_sub) = subpath.strip_prefix("/upload/resumable") {
         let session_id = resumable_sub.trim_start_matches('/').trim();
         if method == "POST" && session_id.is_empty() {
-            let payload: serde_json::Value = match serde_json::from_str(body) {
+            let payload: serde_json::Value = match serde_json::from_slice(body_bytes) {
                 Ok(v) => v,
                 Err(_) => {
                     return (
@@ -324,6 +442,23 @@ pub async fn handle_storage_request(
                     )
                 }
             };
+            let esc_bucket = bucket_id.replace('\'', "''");
+            let bucket_sql = format!("SELECT public FROM _storage_buckets WHERE id = '{esc_bucket}'");
+            let is_public_bucket = match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
+                Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+                    matches!(&rows[0][0], Value::Boolean(true))
+                }
+                _ => false,
+            };
+            if !is_public_bucket && !ctx.is_admin && !ctx.is_authenticated() {
+                return (
+                    401,
+                    "Unauthorized",
+                    serde_json::json!({ "error": "authentication required to upload to private bucket" }),
+                    None,
+                );
+            }
+
             let object_name = match payload
                 .get("object_name")
                 .or_else(|| payload.get("name"))
@@ -396,6 +531,19 @@ pub async fn handle_storage_request(
                 }
             };
 
+            let sess_owner_id = match &sess_row[3] {
+                Value::Integer(i) => Some(*i),
+                _ => None,
+            };
+            if !ctx.is_admin && sess_owner_id.is_some() && ctx.user_id != sess_owner_id {
+                return (
+                    403,
+                    "Forbidden",
+                    serde_json::json!({ "error": "cannot access resumable session owned by another user" }),
+                    None,
+                );
+            }
+
             let bucket_id = match &sess_row[1] {
                 Value::Text(s) => s.clone(),
                 _ => String::new(),
@@ -418,7 +566,7 @@ pub async fn handle_storage_request(
             };
 
             if method == "PATCH" {
-                let chunk_bytes = body.as_bytes();
+                let chunk_bytes = body_bytes;
                 let tmp_file = get_storage_root().join("tmp_resumable").join(session_id);
                 let mut existing_bytes = fs::read(&tmp_file).unwrap_or_default();
                 existing_bytes.extend_from_slice(chunk_bytes);
@@ -549,7 +697,7 @@ pub async fn handle_storage_request(
                 );
             }
 
-            let payload: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let payload: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
             let expires_in = payload
                 .get("expiresIn")
                 .and_then(|v| v.as_u64())
@@ -603,7 +751,7 @@ pub async fn handle_storage_request(
                 }
             }
             "POST" => {
-                let payload: serde_json::Value = match serde_json::from_str(body) {
+                let payload: serde_json::Value = match serde_json::from_slice(body_bytes) {
                     Ok(v) => v,
                     Err(_) => {
                         return (
@@ -685,7 +833,7 @@ pub async fn handle_storage_request(
             }
             match method {
                 "POST" => {
-                    let payload: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                    let payload: serde_json::Value = serde_json::from_slice(body_bytes).unwrap_or_default();
                     let prefix = payload
                         .get("prefix")
                         .and_then(|v| v.as_str())
@@ -876,24 +1024,31 @@ pub async fn handle_storage_request(
             let bucket_id = sanitize_object_path(bucket_id);
             let object_key = sanitize_object_path(object_key);
 
-            let mut format_choice = "origin".to_string();
+            let mut has_transform_param = false;
             for pair in query_str.split('&') {
                 if let Some((k, v)) = pair.split_once('=') {
                     if k == "format" {
-                        format_choice = v.to_lowercase();
+                        if v.to_lowercase() != "origin" {
+                            has_transform_param = true;
+                        }
+                    } else if k == "width" || k == "height" || k == "resize" || k == "quality" {
+                        has_transform_param = true;
                     }
                 }
             }
 
-            let bucket_sql =
-                format!("SELECT public FROM _storage_buckets WHERE id = '{bucket_id}'");
-            let is_public_bucket =
-                match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
-                    Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
-                        matches!(&rows[0][0], Value::Boolean(true))
-                    }
-                    _ => false,
-                };
+            if has_transform_param {
+                return (
+                    501,
+                    "Not Implemented",
+                    serde_json::json!({
+                        "error": "image transformation is not supported in the embedded engine",
+                        "code": "image_transformation_unsupported",
+                        "message": "Dynamic image resizing and transcoding require an external transformation service"
+                    }),
+                    None,
+                );
+            }
 
             if is_authenticated_path && !ctx.is_authenticated() && !ctx.is_admin {
                 return (
@@ -904,33 +1059,34 @@ pub async fn handle_storage_request(
                 );
             }
 
-            if !is_public_bucket && !ctx.is_admin && !ctx.is_authenticated() {
-                return (
-                    401,
-                    "Unauthorized",
-                    serde_json::json!({ "error": "access denied to private bucket" }),
-                    None,
-                );
+            match check_object_read_authorization(db, &bucket_id, &object_key, ctx, query_str) {
+                StorageAuthDecision::Allowed => {},
+                StorageAuthDecision::Unauthorized(msg) => {
+                    return (401, "Unauthorized", serde_json::json!({ "error": msg }), None);
+                }
+                StorageAuthDecision::Forbidden(msg) => {
+                    return (403, "Forbidden", serde_json::json!({ "error": msg }), None);
+                }
+                StorageAuthDecision::BucketNotFound => {
+                    return (404, "Not Found", serde_json::json!({ "error": "bucket not found" }), None);
+                }
             }
 
             let file_path = get_storage_root().join(&bucket_id).join(&object_key);
             if file_path.exists() {
                 if let Ok(bytes) = fs::read(&file_path) {
-                    let effective_format = if format_choice != "origin" {
-                        format_choice.as_str()
-                    } else if object_key.ends_with(".png") {
-                        "png"
+                    let content_type = if object_key.ends_with(".png") {
+                        "image/png"
                     } else if object_key.ends_with(".webp") {
-                        "webp"
+                        "image/webp"
+                    } else if object_key.ends_with(".avif") {
+                        "image/avif"
+                    } else if object_key.ends_with(".gif") {
+                        "image/gif"
+                    } else if object_key.ends_with(".svg") {
+                        "image/svg+xml"
                     } else {
-                        "jpeg"
-                    };
-
-                    let content_type = match effective_format {
-                        "webp" => "image/webp",
-                        "png" => "image/png",
-                        "avif" => "image/avif",
-                        _ => "image/jpeg",
+                        "image/jpeg"
                     };
 
                     let mut hasher = Sha256::new();
@@ -974,65 +1130,16 @@ pub async fn handle_storage_request(
 
             match method {
                 "GET" => {
-                    // Check query params for signed token
-                    let mut token_opt = None;
-                    let mut expires_opt = None;
-                    for pair in query_str.split('&') {
-                        if let Some((k, v)) = pair.split_once('=') {
-                            if k == "token" {
-                                token_opt = Some(v);
-                            } else if k == "expires" {
-                                expires_opt = v.parse::<u64>().ok();
-                            }
+                    match check_object_read_authorization(db, &bucket_id, &object_key, ctx, query_str) {
+                        StorageAuthDecision::Allowed => {},
+                        StorageAuthDecision::Unauthorized(msg) => {
+                            return (401, "Unauthorized", serde_json::json!({ "error": msg }), None);
                         }
-                    }
-
-                    let is_valid_signed_request =
-                        if let (Some(token), Some(expires_at)) = (token_opt, expires_opt) {
-                            let secret = crate::auth::jwt_secret();
-                            verify_download_signature(
-                                &bucket_id,
-                                &object_key,
-                                expires_at,
-                                token,
-                                &secret,
-                            )
-                        } else {
-                            false
-                        };
-
-                    // Check if bucket is public
-                    let bucket_sql =
-                        format!("SELECT public FROM _storage_buckets WHERE id = '{bucket_id}'");
-                    let is_public_bucket =
-                        match db.execute_with_context(&bucket_sql, &ExecutionContext::admin()) {
-                            Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
-                                matches!(&rows[0][0], Value::Boolean(true))
-                            }
-                            _ => false,
-                        };
-
-                    let owner_opt = get_object_owner(db, &obj_id);
-                    let is_owner = match (owner_opt, ctx.user_id) {
-                        (Some(Some(owner_id)), Some(caller_id)) => owner_id == caller_id,
-                        _ => false,
-                    };
-
-                    if !is_public_bucket && !ctx.is_admin && !is_valid_signed_request && !is_owner {
-                        if !ctx.is_authenticated() {
-                            return (
-                                401,
-                                "Unauthorized",
-                                serde_json::json!({ "error": "access denied to private object" }),
-                                None,
-                            );
-                        } else {
-                            return (
-                                403,
-                                "Forbidden",
-                                serde_json::json!({ "error": "access denied to private object owned by another user" }),
-                                None,
-                            );
+                        StorageAuthDecision::Forbidden(msg) => {
+                            return (403, "Forbidden", serde_json::json!({ "error": msg }), None);
+                        }
+                        StorageAuthDecision::BucketNotFound => {
+                            return (404, "Not Found", serde_json::json!({ "error": "bucket not found" }), None);
                         }
                     }
 
@@ -1138,7 +1245,7 @@ pub async fn handle_storage_request(
                         let _ = fs::create_dir_all(parent);
                     }
 
-                    let bytes = body.as_bytes();
+                    let bytes = body_bytes;
                     if fs::write(&file_path, bytes).is_err() {
                         return (
                             500,

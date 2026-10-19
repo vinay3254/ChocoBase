@@ -1,7 +1,6 @@
 //! RFC 6455 WebSocket Engine for Supabase Realtime Channels in ChocoBase.
 //! Provides persistent full-duplex WebSocket connections for live Broadcast, Presence, and Database Changefeeds.
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -208,8 +207,7 @@ pub async fn handle_websocket_session(
     let mut raw_buf = Vec::new();
     let mut temp_chunk = [0u8; 4096];
 
-    let mut subscribed_topics: HashMap<String, tokio::sync::broadcast::Receiver<BroadcastMessage>> =
-        HashMap::new();
+    let (bcast_tx, mut bcast_rx) = tokio::sync::mpsc::unbounded_channel::<BroadcastMessage>();
     let mut db_change_rx = db.subscribe();
 
     loop {
@@ -247,8 +245,15 @@ pub async fn handle_websocket_session(
                                     let req_ref = v.get("ref").and_then(|s| s.as_str()).unwrap_or("");
 
                                     if event == "phx_join" {
-                                        let rx = realtime_mgr.subscribe(topic);
-                                        subscribed_topics.insert(topic.to_string(), rx);
+                                        let mut rx = realtime_mgr.subscribe(topic);
+                                        let tx_clone = bcast_tx.clone();
+                                        tokio::spawn(async move {
+                                            while let Ok(msg) = rx.recv().await {
+                                                if tx_clone.send(msg).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        });
                                         let reply = serde_json::json!({
                                             "topic": topic,
                                             "event": "phx_reply",
@@ -284,6 +289,21 @@ pub async fn handle_websocket_session(
                         _ => {}
                     }
                 }
+            }
+            Some(bcast) = bcast_rx.recv() => {
+                let msg_json = serde_json::json!({
+                    "topic": bcast.channel,
+                    "event": "broadcast",
+                    "payload": bcast.payload,
+                    "sender_id": bcast.sender_id,
+                    "sender_role": bcast.sender_role,
+                    "timestamp": bcast.timestamp
+                });
+                let frame = encode_text_frame(&msg_json.to_string());
+                if socket.write_all(&frame).await.is_err() {
+                    break;
+                }
+                let _ = socket.flush().await;
             }
             db_change = db_change_rx.recv() => {
                 if let Ok(evt) = db_change {

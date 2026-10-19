@@ -50,6 +50,7 @@ async fn send_http_request(
 
 #[tokio::test]
 async fn test_isolated_function_runtime_and_timeout_enforcement() {
+    std::env::set_var("CHOCOBASE_TRUSTED_LOCAL_FUNCTIONS", "true");
     let file = NamedTempFile::new().unwrap();
     let db = SharedDatabase::create(file.path()).unwrap();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();

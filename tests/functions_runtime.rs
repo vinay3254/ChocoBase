@@ -59,7 +59,7 @@ async fn test_serverless_functions_deploy_and_invoke() {
         "POST",
         "/v1/functions/v1/deploy",
         None,
-        Some(r#"{"name": "greeter", "runtime": "transform"}"#),
+        Some(r#"{"name": "greeter", "runtime": "deno"}"#),
     )
     .await;
     assert_eq!(code, 403);
@@ -97,13 +97,30 @@ async fn test_serverless_functions_deploy_and_invoke() {
     assert_eq!(code, 200);
     let admin_token = login_res["access_token"].as_str().unwrap();
 
-    // 3. Deploy function with admin token
+    // 2b. Unsupported runtime 'transform' MUST be rejected with 400 Bad Request
+    let bad_deploy = r#"{
+        "name": "fake_transform",
+        "runtime": "transform",
+        "script": "return input",
+        "verify_jwt": false
+    }"#;
+    let (code, err_res) = send_http_request(
+        bound_addr,
+        "POST",
+        "/v1/functions/v1/deploy",
+        Some(&format!("Bearer {admin_token}")),
+        Some(bad_deploy),
+    )
+    .await;
+    assert_eq!(code, 400, "Fabricated 'transform' runtime must be rejected: {:?}", err_res);
+
+    // 3. Deploy real function with admin token using standard Deno Request/Response handler
     let deploy_payload = r#"{
         "name": "greeter",
-        "runtime": "transform",
-        "script": "return { message: 'Hello ' + input.name }",
+        "runtime": "deno",
+        "script": "export default async function(req: Request) { const body = await req.json(); return Response.json({ message: 'Hello ' + (body.name || 'World') }); }",
         "verify_jwt": false,
-        "timeout_ms": 3000
+        "timeout_ms": 5000
     }"#;
     let (code, deploy_res) = send_http_request(
         bound_addr,
@@ -125,8 +142,8 @@ async fn test_serverless_functions_deploy_and_invoke() {
     assert_eq!(funcs.len(), 1);
     assert_eq!(funcs[0]["name"], "greeter");
 
-    // 5. Invoke function
-    let invoke_payload = r#"{"echo": "Antigravity Assistant", "name": "World"}"#;
+    // 5. Invoke function and assert actual script outcome (not canned echo)
+    let invoke_payload = r#"{"name": "Antigravity Pair"}"#;
     let (code, invoke_res) = send_http_request(
         bound_addr,
         "POST",
@@ -135,8 +152,6 @@ async fn test_serverless_functions_deploy_and_invoke() {
         Some(invoke_payload),
     )
     .await;
-    assert_eq!(code, 200);
-    assert_eq!(invoke_res["function"], "greeter");
-    assert_eq!(invoke_res["status"], "executed");
-    assert_eq!(invoke_res["echo"], "Antigravity Assistant");
+    assert_eq!(code, 200, "Invoke failed: {:?}", invoke_res);
+    assert_eq!(invoke_res["message"], "Hello Antigravity Pair");
 }

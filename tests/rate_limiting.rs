@@ -99,3 +99,119 @@ async fn send_http_get(addr: SocketAddr, path: &str) -> (u16, Vec<String>, Strin
 
     (status_code, header_lines, resp_body)
 }
+
+async fn send_http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, Vec<String>, String) {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    socket.write_all(req.as_bytes()).await.unwrap();
+    socket.flush().await.unwrap();
+
+    let mut response_buf = Vec::new();
+    socket.read_to_end(&mut response_buf).await.unwrap();
+
+    let s = String::from_utf8_lossy(&response_buf);
+    let mut header_lines = Vec::new();
+    let mut lines = s.lines();
+
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(500);
+
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            break;
+        }
+        header_lines.push(line.to_string());
+    }
+
+    let body_start = s.find("\r\n\r\n").map(|i| i + 4).unwrap_or(s.len());
+    let resp_body = s[body_start..].to_string();
+
+    (status_code, header_lines, resp_body)
+}
+
+#[tokio::test]
+async fn test_rate_limiting_policy_namespacing_and_auth_isolation() {
+    let tmp = NamedTempFile::new().unwrap();
+    let db = SharedDatabase::create(tmp.path()).unwrap();
+
+    let (server, addr) = HttpServer::bind("127.0.0.1:0".parse().unwrap(), db)
+        .await
+        .unwrap();
+
+    // 1. Send >30 ordinary API requests (35 GET / requests)
+    for _ in 0..35 {
+        let (status, _, _) = send_http_get(addr, "/").await;
+        assert_eq!(status, 200, "ordinary API requests within budget should succeed");
+    }
+
+    // 2. Signup and login must succeed despite >30 prior ordinary API requests
+    let signup_payload = r#"{"email": "rate_user@example.com", "password": "Password123!"}"#;
+    let (s_signup, _, b_signup) = send_http_post(addr, "/auth/v1/signup", signup_payload).await;
+    assert!(s_signup == 200 || s_signup == 201, "signup must succeed after >30 ordinary API requests (got {s_signup})");
+    let json_signup: serde_json::Value = serde_json::from_str(&b_signup).unwrap();
+    assert_eq!(json_signup["status"], "ok");
+
+    let login_payload = r#"{"email": "rate_user@example.com", "password": "Password123!"}"#;
+    let (s_login, _, b_login) = send_http_post(addr, "/auth/v1/token", login_payload).await;
+    assert_eq!(s_login, 200, "login must succeed after >30 ordinary API requests");
+    let json_login: serde_json::Value = serde_json::from_str(&b_login).unwrap();
+    assert!(json_login["access_token"].is_string());
+
+    // 3. Repeated auth attempts hit 429 independently (auth limit = 30)
+    // 2 auth requests performed so far (signup + login). Perform 28 more to reach 30.
+    for _ in 0..28 {
+        let (s, _, _) = send_http_post(addr, "/auth/v1/token", login_payload).await;
+        assert_eq!(s, 200, "auth request within 30-request limit should succeed");
+    }
+
+    // The 31st auth request must be throttled with HTTP 429 and Retry-After
+    let (s_auth_throttled, headers_auth, b_auth_throttled) =
+        send_http_post(addr, "/auth/v1/token", login_payload).await;
+    assert_eq!(
+        s_auth_throttled, 429,
+        "repeated auth attempts beyond 30 must hit 429 independently"
+    );
+    assert!(
+        headers_auth
+            .iter()
+            .any(|h| h.to_lowercase().starts_with("retry-after:")),
+        "auth 429 response must contain Retry-After header"
+    );
+    let json_auth_err: serde_json::Value = serde_json::from_str(&b_auth_throttled).unwrap();
+    assert!(json_auth_err.get("error").is_some());
+    assert!(json_auth_err.get("retry_after").is_some());
+
+    // 4. Normal API budget remains enforced (api limit = 200)
+    // 35 ordinary requests performed so far. Send 165 more to reach 200.
+    for _ in 0..165 {
+        let (status, _, _) = send_http_get(addr, "/").await;
+        assert_eq!(status, 200, "ordinary API requests up to 200 should succeed");
+    }
+
+    // The 201st ordinary request must be throttled with HTTP 429 and Retry-After
+    let (s_api_throttled, headers_api, b_api_throttled) = send_http_get(addr, "/").await;
+    assert_eq!(
+        s_api_throttled, 429,
+        "ordinary API requests beyond 200 must hit 429"
+    );
+    assert!(
+        headers_api
+            .iter()
+            .any(|h| h.to_lowercase().starts_with("retry-after:")),
+        "api 429 response must contain Retry-After header"
+    );
+    let json_api_err: serde_json::Value = serde_json::from_str(&b_api_throttled).unwrap();
+    assert!(json_api_err.get("error").is_some());
+    assert!(json_api_err.get("retry_after").is_some());
+
+    server.shutdown();
+}

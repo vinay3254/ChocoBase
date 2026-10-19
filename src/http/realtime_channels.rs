@@ -64,6 +64,13 @@ impl RealtimeChannelManager {
         }
     }
 
+    pub fn invalidate_user(&self, user_id: i64) {
+        let mut map = self.presence.write().unwrap();
+        for (_, pres_map) in map.iter_mut() {
+            pres_map.retain(|_, entry| entry.user_id != Some(user_id));
+        }
+    }
+
     pub fn track_presence(
         &self,
         channel: &str,

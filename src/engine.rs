@@ -154,6 +154,10 @@ impl SharedDatabase {
         self.db.lock().unwrap().list_indexes(table)
     }
 
+    pub fn list_policies(&self, table: &str) -> Vec<crate::types::schema::PolicySchema> {
+        self.db.lock().unwrap().list_policies(table)
+    }
+
     pub fn pager_stats(&self) -> crate::storage::pager::PagerStats {
         self.db.lock().unwrap().pager_stats()
     }
@@ -1953,6 +1957,12 @@ impl Database {
     pub fn list_indexes(&mut self, table: &str) -> Vec<crate::types::schema::IndexSchema> {
         self.catalog
             .list_indexes_for_table(&mut self.pager, table)
+            .unwrap_or_default()
+    }
+
+    pub fn list_policies(&mut self, table: &str) -> Vec<crate::types::schema::PolicySchema> {
+        self.catalog
+            .list_policies_for_table(&mut self.pager, table)
             .unwrap_or_default()
     }
 

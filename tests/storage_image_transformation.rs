@@ -41,8 +41,8 @@ async fn test_storage_image_transformation_and_rendering_pipeline() {
     .await;
     assert_eq!(up_status, 200);
 
-    // 3. Query Image Transformation endpoint with format=webp
-    let (render_status, headers_webp, body_webp) = send_http_req(
+    // 3. Query Image Transformation endpoint with format=webp and resize params
+    let (render_status, _headers_webp, body_webp) = send_http_req(
         addr,
         "GET",
         "/v1/storage/v1/render/image/public/media/avatars/user1.jpg?width=200&height=200&format=webp&quality=85",
@@ -50,41 +50,35 @@ async fn test_storage_image_transformation_and_rendering_pipeline() {
         "",
     )
     .await;
-    assert_eq!(render_status, 200);
-    assert_eq!(body_webp, image_data);
+    // Explicit documented contract: unsupported transformation returns 501 Not Implemented
+    assert_eq!(render_status, 501);
+    let val: serde_json::Value = serde_json::from_str(&body_webp).unwrap();
+    assert_eq!(val["code"], "image_transformation_unsupported");
 
-    let has_webp_content_type = headers_webp
-        .iter()
-        .any(|h| h.to_lowercase().starts_with("content-type: image/webp"));
-    assert!(
-        has_webp_content_type,
-        "expected image/webp content-type header"
-    );
-
-    let has_etag = headers_webp
-        .iter()
-        .any(|h| h.to_lowercase().starts_with("etag:"));
-    assert!(has_etag, "expected etag header");
-
-    // 4. Query Image Transformation endpoint with format=png
-    let (render_png_status, headers_png, body_png) = send_http_req(
+    // 4. Query origin image endpoint without transforms (format=origin)
+    let (render_origin_status, headers_origin, body_origin) = send_http_req(
         addr,
         "GET",
-        "/v1/storage/v1/render/image/public/media/avatars/user1.jpg?format=png",
+        "/v1/storage/v1/render/image/public/media/avatars/user1.jpg?format=origin",
         None,
         "",
     )
     .await;
-    assert_eq!(render_png_status, 200);
-    assert_eq!(body_png, image_data);
+    assert_eq!(render_origin_status, 200);
+    assert_eq!(body_origin, image_data);
 
-    let has_png_content_type = headers_png
+    let has_jpeg_content_type = headers_origin
         .iter()
-        .any(|h| h.to_lowercase().starts_with("content-type: image/png"));
+        .any(|h| h.to_lowercase().starts_with("content-type: image/jpeg"));
     assert!(
-        has_png_content_type,
-        "expected image/png content-type header"
+        has_jpeg_content_type,
+        "expected image/jpeg content-type header for .jpg file"
     );
+
+    let has_etag = headers_origin
+        .iter()
+        .any(|h| h.to_lowercase().starts_with("etag:"));
+    assert!(has_etag, "expected etag header");
 
     server.shutdown();
 }

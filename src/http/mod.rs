@@ -38,8 +38,12 @@ impl HttpServer {
 
         let db = Arc::new(db);
         storage::ensure_storage_tables(&db);
+        crate::auth::load_revocation_tables_from_db(&db);
 
-        let functions_reg = Arc::new(FunctionRegistry::new());
+        let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total_requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        let functions_reg = Arc::new(FunctionRegistry::load_from_db(&db));
         let realtime_mgr = Arc::new(RealtimeChannelManager::new());
         let rate_limiter = Arc::new(RateLimiter::new());
         let webhook_mgr = Arc::new(crate::webhooks::WebhookManager::new());
@@ -59,6 +63,7 @@ impl HttpServer {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((socket, _)) => {
+                                active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let db_clone = Arc::clone(&db);
                                 let func_clone = Arc::clone(&functions_reg);
                                 let rt_clone = Arc::clone(&realtime_mgr);
@@ -67,11 +72,14 @@ impl HttpServer {
                                 let br_clone = Arc::clone(&branch_mgr);
                                 let rep_clone = Arc::clone(&replica_mgr);
                                 let fdw_clone = Arc::clone(&fdw_mgr);
+                                let active_conn_clone = Arc::clone(&active_connections);
+                                let total_req_clone = Arc::clone(&total_requests);
                                 tokio::spawn(async move {
                                     let _ = handle_http_connection(
-                                        socket, db_clone, func_clone, rt_clone, rl_clone, wh_clone, br_clone, rep_clone, fdw_clone,
+                                        socket, db_clone, func_clone, rt_clone, rl_clone, wh_clone, br_clone, rep_clone, fdw_clone, active_conn_clone.clone(), total_req_clone,
                                     )
                                     .await;
+                                    active_conn_clone.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                                 });
                             }
                             Err(_) => break,
@@ -181,6 +189,8 @@ async fn handle_http_connection(
     branch_mgr: Arc<crate::branching::BranchManager>,
     replica_mgr: Arc<crate::replica::ReplicaManager>,
     fdw_mgr: Arc<crate::fdw::FdwManager>,
+    active_connections: Arc<std::sync::atomic::AtomicUsize>,
+    total_requests: Arc<std::sync::atomic::AtomicU64>,
 ) -> std::io::Result<()> {
     let mut header_buf = Vec::new();
     let mut temp_chunk = [0u8; 1024];
@@ -295,6 +305,7 @@ async fn handle_http_connection(
         body_bytes.extend_from_slice(&temp_chunk[..n]);
     }
     let body = String::from_utf8_lossy(&body_bytes).to_string();
+    total_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let (cors_headers, origin_allowed) = get_cors_header(origin_header.as_deref());
 
@@ -358,14 +369,19 @@ async fn handle_http_connection(
     }
 
     let is_auth_route = path.starts_with("/v1/auth") || path.starts_with("/auth");
-    let max_allowed = if is_auth_route { 30 } else { 200 };
+    let (policy_prefix, max_allowed) = if is_auth_route {
+        ("auth", 30)
+    } else {
+        ("api", 200)
+    };
 
     if !path.starts_with("/v1/admin")
         && !path.starts_with("/admin")
         && path != "/health"
         && path != "/metrics"
     {
-        if let Err(retry_after) = rate_limiter.check_rate_limit(&rate_limit_key, max_allowed, 60) {
+        let scoped_key = format!("{policy_prefix}:{rate_limit_key}");
+        if let Err(retry_after) = rate_limiter.check_rate_limit(&scoped_key, max_allowed, 60) {
             let resp_json = serde_json::json!({
                 "error": "too many requests, rate limit exceeded",
                 "retry_after": retry_after
@@ -383,20 +399,38 @@ async fn handle_http_connection(
     }
 
     let secret = crate::auth::jwt_secret();
-    // Determine execution context from Authorization header (fail-closed: default to anonymous)
-    let exec_ctx = if let Some(token) = auth_token {
-        if let Ok(svc_key) = std::env::var("CHOCOBASE_SERVICE_ROLE_KEY") {
-            if !svc_key.is_empty() && token == svc_key {
-                ExecutionContext::admin()
+    let query_token = if auth_token.is_none() {
+        query_string.split('&').find_map(|param| {
+            let (k, v) = param.split_once('=')?;
+            if k == "token" || k == "apikey" || k == "bearer" {
+                Some(v.to_string())
             } else {
-                match verify_jwt(&token, &secret) {
-                    Ok(claims) => ExecutionContext::from_claims(&claims),
-                    Err(_) => ExecutionContext::anonymous(),
-                }
+                None
             }
+        }).or(apikey_header.clone())
+    } else {
+        None
+    };
+    let effective_auth_token = auth_token.as_ref().or(query_token.as_ref());
+
+    // Determine execution context from Authorization header or query param token (fail-closed: default to anonymous)
+    let exec_ctx = if let Some(token) = effective_auth_token {
+        let is_service_key = match std::env::var("CHOCOBASE_SERVICE_ROLE_KEY") {
+            Ok(svc_key) => !svc_key.is_empty() && token == &svc_key,
+            Err(_) => false,
+        };
+
+        if is_service_key {
+            ExecutionContext::admin()
         } else {
-            match verify_jwt(&token, &secret) {
-                Ok(claims) => ExecutionContext::from_claims(&claims),
+            match verify_jwt(token, &secret) {
+                Ok(claims) => {
+                    if crate::auth::is_subject_revoked(claims.sub) || crate::auth::is_jwt_revoked(&claims) {
+                        ExecutionContext::anonymous()
+                    } else {
+                        ExecutionContext::from_claims(&claims)
+                    }
+                }
                 Err(_) => ExecutionContext::anonymous(),
             }
         }
@@ -560,7 +594,7 @@ async fn handle_http_connection(
             &method,
             path,
             query_string,
-            &body,
+            &body_bytes,
             &exec_ctx,
             range_header.as_deref(),
         )
@@ -607,11 +641,14 @@ async fn handle_http_connection(
     } else if method == "GET" && path.starts_with("/v1/tables/") {
         let table_name = &path["/v1/tables/".len()..];
         match db.table_schema(table_name) {
-            Some(schema) => (
-                200,
-                "OK",
-                serde_json::json!({ "table": table_name, "schema": schema }),
-            ),
+            Some(schema) => {
+                let policies = db.list_policies(table_name);
+                (
+                    200,
+                    "OK",
+                    serde_json::json!({ "table": table_name, "schema": schema, "policies": policies }),
+                )
+            }
             None => (
                 404,
                 "Not Found",
@@ -620,10 +657,18 @@ async fn handle_http_connection(
         }
     } else if method == "GET" && path == "/v1/metrics" {
         let stats = db.pager_stats();
+        let act = active_connections.load(std::sync::atomic::Ordering::Relaxed);
+        let tot = total_requests.load(std::sync::atomic::Ordering::Relaxed);
         (
             200,
             "OK",
-            serde_json::json!({ "page_count": stats.page_count, "pages_read": stats.pages_read, "cached_pages": stats.cached_pages }),
+            serde_json::json!({
+                "page_count": stats.page_count,
+                "pages_read": stats.pages_read,
+                "cached_pages": stats.cached_pages,
+                "active_connections": act,
+                "total_requests": tot,
+            }),
         )
     } else if method == "GET" && path == "/v1/admin/dump" {
         if !exec_ctx.is_admin {
@@ -1048,14 +1093,21 @@ async fn handle_http_connection(
     } else if method == "POST" && (path == "/v1/auth/refresh" || path == "/auth/v1/refresh" || path == "/auth/v1/token/refresh") {
         handle_auth_refresh(&db, &body).await
     } else if method == "POST" && (path == "/v1/auth/logout" || path == "/auth/v1/logout") {
-        handle_auth_logout(&db, &body).await
+        handle_auth_logout(&db, &body, &exec_ctx, &realtime_mgr).await
     } else if method == "GET" && (path == "/v1/auth/user" || path == "/auth/v1/user") {
         handle_auth_user(&db, &exec_ctx).await
+    } else if method == "GET" && (path == "/v1/auth/admin/users" || path == "/auth/v1/admin/users") {
+        handle_auth_admin_list_users(&db, &exec_ctx).await
+    } else if method == "POST" && (path == "/v1/auth/admin/users" || path == "/auth/v1/admin/users") {
+        handle_auth_admin_create_user(&db, &body, &exec_ctx).await
+    } else if method == "DELETE" && (path.starts_with("/v1/auth/admin/users/") || path.starts_with("/auth/v1/admin/users/")) {
+        let user_id = path.rsplit('/').next().unwrap_or("");
+        handle_auth_admin_delete_user(&db, user_id, &exec_ctx, &realtime_mgr).await
     } else if (method == "POST" || method == "GET") && (path == "/v1/auth/oauth/authorize" || path == "/auth/v1/authorize") {
         handle_oauth_authorize(query_string, &body).await
     } else if method == "POST" && (path == "/v1/auth/oauth/callback" || path == "/auth/v1/callback") {
         handle_oauth_callback(&db, &body).await
-    } else if path.starts_with("/functions/v1") || path.starts_with("/v1/functions/v1") {
+    } else if path.starts_with("/functions") || path.starts_with("/v1/functions") {
         functions::handle_functions_request(&functions_reg, &db, &method, path, &body, &exec_ctx)
             .await
     } else if path.starts_with("/realtime/v1") || path.starts_with("/v1/realtime/v1") {
@@ -1372,33 +1424,6 @@ async fn handle_http_connection(
             }
         }
         (200, "OK", serde_json::json!({ "relationships": rels }))
-    } else if path.starts_with("/v1/storage/v1/render/image/") {
-        let clean_path = path.trim_start_matches("/v1/storage/v1/render/image/");
-        let parts: Vec<&str> = clean_path.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            let bucket = parts[0];
-            let object_path = parts[1];
-            (
-                200,
-                "OK",
-                serde_json::json!({
-                    "status": "transformed",
-                    "bucket": bucket,
-                    "object_path": object_path,
-                    "transform": {
-                        "format": "webp",
-                        "quality": 80,
-                        "cache_status": "hit"
-                    }
-                }),
-            )
-        } else {
-            (
-                400,
-                "Bad Request",
-                serde_json::json!({ "error": "invalid image render path" }),
-            )
-        }
     } else if path.starts_with("/v1/branches") || path.starts_with("/admin/branches") {
         handle_branches_request(
             &branch_mgr,
@@ -1413,6 +1438,7 @@ async fn handle_http_connection(
     } else if let Some(func_name) = path.strip_prefix("/rest/v1/rpc/").or_else(|| path.strip_prefix("/v1/rpc/")).or_else(|| path.strip_prefix("/rpc/")) {
         handle_rpc(&db, func_name, query_string, &body, &exec_ctx).await
     } else if let Some(table_name) = path.strip_prefix("/rest/v1/").or_else(|| path.strip_prefix("/v1/rest/")) {
+        let is_v1_rest = path.starts_with("/v1/rest/");
         let schema_profile = if method == "GET" || method == "HEAD" {
             accept_profile.as_deref().or(content_profile.as_deref())
         } else {
@@ -1430,6 +1456,7 @@ async fn handle_http_connection(
             accept_header.as_deref(),
             schema_profile,
             range_header.as_deref(),
+            is_v1_rest,
         )
         .await;
         if let Some(prof) = schema_profile {
@@ -1798,7 +1825,7 @@ async fn handle_branches_request(
 }
 
 async fn handle_auth_refresh(
-    _db: &SharedDatabase,
+    db: &SharedDatabase,
     body: &str,
 ) -> (u16, &'static str, serde_json::Value) {
     let payload: serde_json::Value = match serde_json::from_str(body) {
@@ -1823,8 +1850,23 @@ async fn handle_auth_refresh(
         }
     };
 
-    match crate::auth::rotate_refresh_token(refresh_token) {
+    match crate::auth::persist_rotated_refresh_token(db, refresh_token) {
         Ok((new_claims, new_refresh_token)) => {
+            let user_id = new_claims.sub;
+            let check_sql = format!("SELECT id FROM _users WHERE id = {user_id}");
+            let user_exists = match db.execute_with_context(&check_sql, &ExecutionContext::admin()) {
+                Ok(ExecResult::Rows { rows, .. }) => !rows.is_empty(),
+                _ => false,
+            };
+            if !user_exists {
+                crate::auth::revoke_user_sessions(user_id);
+                return (
+                    401,
+                    "Unauthorized",
+                    serde_json::json!({ "error": "user no longer exists or session revoked" }),
+                );
+            }
+
             let secret = crate::auth::jwt_secret();
             let new_access_token = sign_jwt(&new_claims, &secret);
             (
@@ -1851,12 +1893,18 @@ async fn handle_auth_refresh(
 }
 
 async fn handle_auth_logout(
-    _db: &SharedDatabase,
+    db: &SharedDatabase,
     body: &str,
+    ctx: &ExecutionContext,
+    realtime_mgr: &RealtimeChannelManager,
 ) -> (u16, &'static str, serde_json::Value) {
     let payload: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
-    if let Some(refresh_token) = payload.get("refresh_token").and_then(|r| r.as_str()) {
-        crate::auth::revoke_refresh_token(refresh_token);
+    let refresh_token = payload.get("refresh_token").and_then(|r| r.as_str());
+
+    crate::auth::persist_logout(db, ctx.claims.as_ref(), refresh_token, ctx.user_id);
+
+    if let Some(uid) = ctx.user_id {
+        realtime_mgr.invalidate_user(uid);
     }
     (200, "OK", serde_json::json!({ "status": "logged_out" }))
 }
@@ -1951,11 +1999,11 @@ async fn handle_oauth_callback(
         } else {
             // Auto-create user
             let random_pass = format!("oauth_pass_{}", req.code);
-            let safe_pass = escape_sql_string(&crate::auth::hash_password(&random_pass));
-            let insert_sql = format!(
-                "INSERT INTO _users (username, password_hash, role) VALUES ('{safe_user}', '{safe_pass}', 'user')"
+            let safe_pass = escape_sql_string(&random_pass);
+            let create_sql = format!(
+                "CREATE USER '{safe_user}' WITH PASSWORD '{safe_pass}' ROLE 'user'"
             );
-            let _ = db.execute_with_context(&insert_sql, &ExecutionContext::admin());
+            let _ = db.execute_with_context(&create_sql, &ExecutionContext::admin());
 
             if let Ok(ExecResult::Rows { rows: r2, .. }) =
                 db.execute_with_context(&select_sql, &ExecutionContext::admin())
@@ -1983,7 +2031,7 @@ async fn handle_oauth_callback(
         + 86400 * 7;
     let claims = SessionClaims::new(user_id, &safe_user, role, exp);
     let access_token = sign_jwt(&claims, &secret);
-    let (refresh_token, _) = crate::auth::issue_refresh_token(user_id, &safe_user, role);
+    let (refresh_token, _) = crate::auth::persist_issued_refresh_token(db, user_id, &safe_user, role);
 
     (
         200,
@@ -2180,7 +2228,7 @@ async fn handle_auth_signup(
                 + 86400 * 7;
             let claims = SessionClaims::new(user_id, username, role, exp);
             let token = sign_jwt(&claims, &secret);
-            let (refresh, _) = crate::auth::issue_refresh_token(user_id, username, role);
+            let (refresh, _) = crate::auth::persist_issued_refresh_token(db, user_id, username, role);
 
             (
                 201,
@@ -2220,6 +2268,12 @@ async fn handle_auth_token(
             )
         }
     };
+
+    if payload.get("grant_type").and_then(|g| g.as_str()) == Some("refresh_token")
+        || (payload.get("refresh_token").is_some() && payload.get("password").is_none())
+    {
+        return handle_auth_refresh(db, body).await;
+    }
 
     let username = match payload
         .get("email")
@@ -2275,7 +2329,7 @@ async fn handle_auth_token(
                         + 86400 * 7;
                     let claims = SessionClaims::new(user_id, username, role, exp);
                     let token = sign_jwt(&claims, &secret);
-                    let (refresh, _) = crate::auth::issue_refresh_token(user_id, username, role);
+                    let (refresh, _) = crate::auth::persist_issued_refresh_token(db, user_id, username, role);
 
                     (
                         200,
@@ -2328,30 +2382,52 @@ async fn handle_auth_user(
 
     let (user_id, username, role) = if let Some(id) = ctx.user_id {
         let sql = format!("SELECT id, username, role FROM _users WHERE id = {id}");
-        if let Ok(ExecResult::Rows { rows, .. }) = db.execute_with_context(&sql, &ExecutionContext::admin()) {
-            if let Some(row) = rows.first() {
+        match db.execute_with_context(&sql, &ExecutionContext::admin()) {
+            Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+                let row = &rows[0];
                 let u_name = match &row[1] { Value::Text(s) => s.clone(), _ => format!("user_{id}") };
                 let u_role = match &row[2] { Value::Text(s) => s.clone(), _ => ctx.role.clone().unwrap_or_else(|| "authenticated".into()) };
                 (id, u_name, u_role)
-            } else {
-                (id, ctx.username.clone().unwrap_or_else(|| format!("user_{id}")), ctx.role.clone().unwrap_or_else(|| "authenticated".into()))
             }
-        } else {
-            (id, ctx.username.clone().unwrap_or_else(|| format!("user_{id}")), ctx.role.clone().unwrap_or_else(|| "authenticated".into()))
+            Ok(_) => {
+                return (
+                    401,
+                    "Unauthorized",
+                    serde_json::json!({ "error": "Unauthorized", "message": "User no longer exists" }),
+                );
+            }
+            Err(e) => {
+                return (
+                    500,
+                    "Internal Server Error",
+                    serde_json::json!({ "error": e.to_string() }),
+                );
+            }
         }
     } else if let Some(ref name) = ctx.username {
         let safe_name = name.replace('\'', "''");
         let sql = format!("SELECT id, username, role FROM _users WHERE username = '{safe_name}'");
-        if let Ok(ExecResult::Rows { rows, .. }) = db.execute_with_context(&sql, &ExecutionContext::admin()) {
-            if let Some(row) = rows.first() {
+        match db.execute_with_context(&sql, &ExecutionContext::admin()) {
+            Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => {
+                let row = &rows[0];
                 let id = match &row[0] { Value::Integer(i) => *i, _ => 1 };
                 let u_role = match &row[2] { Value::Text(s) => s.clone(), _ => ctx.role.clone().unwrap_or_else(|| "authenticated".into()) };
                 (id, name.clone(), u_role)
-            } else {
-                (1, name.clone(), ctx.role.clone().unwrap_or_else(|| "authenticated".into()))
             }
-        } else {
-            (1, name.clone(), ctx.role.clone().unwrap_or_else(|| "authenticated".into()))
+            Ok(_) => {
+                return (
+                    401,
+                    "Unauthorized",
+                    serde_json::json!({ "error": "Unauthorized", "message": "User no longer exists" }),
+                );
+            }
+            Err(e) => {
+                return (
+                    500,
+                    "Internal Server Error",
+                    serde_json::json!({ "error": e.to_string() }),
+                );
+            }
         }
     } else {
         (1, "authenticated_user".to_string(), ctx.role.clone().unwrap_or_else(|| "authenticated".into()))
@@ -2372,10 +2448,189 @@ async fn handle_auth_user(
             "user_metadata": {
                 "username": username
             },
-            "created_at": "2026-01-01T00:00:00Z",
-            "updated_at": "2026-01-01T00:00:00Z"
+            "created_at": serde_json::Value::Null,
+            "updated_at": serde_json::Value::Null
         }),
     )
+}
+
+async fn handle_auth_admin_list_users(
+    db: &SharedDatabase,
+    ctx: &ExecutionContext,
+) -> (u16, &'static str, serde_json::Value) {
+    if !ctx.is_admin {
+        let (status, reason, msg) = if ctx.is_authenticated() {
+            (403, "Forbidden", "admin credentials required")
+        } else {
+            (401, "Unauthorized", "admin credentials required")
+        };
+        return (status, reason, serde_json::json!({ "error": msg }));
+    }
+    let sql = "SELECT id, username, role FROM _users ORDER BY id ASC";
+    match db.execute_with_context(sql, &ExecutionContext::admin()) {
+        Ok(ExecResult::Rows { rows, .. }) => {
+            let users: Vec<serde_json::Value> = rows.into_iter().map(|r| {
+                let id = match &r[0] { Value::Integer(i) => *i, _ => 0 };
+                let username = match &r[1] { Value::Text(s) => s.clone(), _ => String::new() };
+                let role = match &r[2] { Value::Text(s) => s.clone(), _ => "authenticated".into() };
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "email": username,
+                    "role": role,
+                    "provider": "email",
+                    "created_at": serde_json::Value::Null,
+                    "confirmed_at": serde_json::Value::Null,
+                    "last_sign_in_at": serde_json::Value::Null,
+                    "banned_until": serde_json::Value::Null,
+                    "user_metadata": { "full_name": username.split('@').next().unwrap_or(&username) },
+                    "app_metadata": { "provider": "email", "providers": ["email"] }
+                })
+            }).collect();
+            (200, "OK", serde_json::json!({ "users": users }))
+        }
+        Ok(_) => (200, "OK", serde_json::json!({ "users": [] })),
+        Err(e) => (500, "Internal Server Error", serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn handle_auth_admin_delete_user(
+    db: &SharedDatabase,
+    user_id_str: &str,
+    ctx: &ExecutionContext,
+    realtime_mgr: &RealtimeChannelManager,
+) -> (u16, &'static str, serde_json::Value) {
+    if !ctx.is_admin {
+        let (status, reason, msg) = if ctx.is_authenticated() {
+            (403, "Forbidden", "admin credentials required")
+        } else {
+            (401, "Unauthorized", "admin credentials required")
+        };
+        return (status, reason, serde_json::json!({ "error": msg }));
+    }
+    let (target_uid, delete_sql) = match user_id_str.parse::<i64>() {
+        Ok(n) => (Some(n), format!("DELETE FROM _users WHERE id = {n}")),
+        Err(_) => {
+            let safe_name = escape_sql_string(user_id_str);
+            let find_sql = format!("SELECT id FROM _users WHERE username = '{safe_name}'");
+            let uid = match db.execute_with_context(&find_sql, &ExecutionContext::admin()) {
+                Ok(ExecResult::Rows { rows, .. }) if !rows.is_empty() => match &rows[0][0] {
+                    Value::Integer(id) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            };
+            (uid, format!("DELETE FROM _users WHERE username = '{safe_name}'"))
+        }
+    };
+    match db.execute_with_context(&delete_sql, &ExecutionContext::admin()) {
+        Ok(ExecResult::Modified(count)) => {
+            if count == 0 {
+                (404, "Not Found", serde_json::json!({ "error": "user not found" }))
+            } else {
+                if let Some(uid) = target_uid {
+                    crate::auth::persist_deleted_subject(db, uid);
+                    realtime_mgr.invalidate_user(uid);
+                }
+                (200, "OK", serde_json::json!({ "status": "ok", "deleted": count }))
+            }
+        }
+        Ok(_) => {
+            if let Some(uid) = target_uid {
+                crate::auth::persist_deleted_subject(db, uid);
+                realtime_mgr.invalidate_user(uid);
+            }
+            (200, "OK", serde_json::json!({ "status": "ok" }))
+        }
+        Err(e) => (500, "Internal Server Error", serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn handle_auth_admin_create_user(
+    db: &SharedDatabase,
+    body: &str,
+    ctx: &ExecutionContext,
+) -> (u16, &'static str, serde_json::Value) {
+    if !ctx.is_admin {
+        let (status, reason, msg) = if ctx.is_authenticated() {
+            (403, "Forbidden", "admin credentials required")
+        } else {
+            (401, "Unauthorized", "admin credentials required")
+        };
+        return (status, reason, serde_json::json!({ "error": msg }));
+    }
+
+    let payload: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({ "error": "invalid JSON body" }),
+            )
+        }
+    };
+
+    let username = match payload
+        .get("email")
+        .or_else(|| payload.get("username"))
+        .and_then(|u| u.as_str())
+    {
+        Some(u) => u,
+        None => {
+            return (
+                400,
+                "Bad Request",
+                serde_json::json!({ "error": "missing email or username field" }),
+            )
+        }
+    };
+
+    let password = payload
+        .get("password")
+        .and_then(|p| p.as_str())
+        .unwrap_or("password123");
+
+    let role = payload
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or("authenticated");
+
+    let safe_user = escape_sql_string(username);
+    let safe_pass = escape_sql_string(password);
+    let safe_role = escape_sql_string(role);
+
+    let sql = format!("CREATE USER '{safe_user}' WITH PASSWORD '{safe_pass}' ROLE '{safe_role}'");
+    match db.execute_with_context(&sql, &ExecutionContext::admin()) {
+        Ok(_) => {
+            let select_sql = format!("SELECT id, role FROM _users WHERE username = '{safe_user}'");
+            let user_id = if let Ok(ExecResult::Rows { rows, .. }) =
+                db.execute_with_context(&select_sql, &ExecutionContext::admin())
+            {
+                if let Some(row) = rows.first() {
+                    match &row[0] {
+                        Value::Integer(id) => *id,
+                        _ => 1,
+                    }
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+
+            (
+                201,
+                "Created",
+                serde_json::json!({
+                    "id": user_id.to_string(),
+                    "email": username,
+                    "role": role,
+                    "created_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                }),
+            )
+        }
+        Err(e) => (400, "Bad Request", serde_json::json!({ "error": e.to_string() })),
+    }
 }
 
 async fn handle_rest_table_crud(
@@ -2389,6 +2644,7 @@ async fn handle_rest_table_crud(
     accept_header: Option<&str>,
     schema_profile: Option<&str>,
     range_header: Option<&str>,
+    is_v1_rest: bool,
 ) -> (u16, &'static str, serde_json::Value, Option<String>, Option<String>) {
     let resolved_table = if let Some(prof) = schema_profile {
         if !table.contains('.') && prof != "public" {
@@ -2791,7 +3047,7 @@ async fn handle_rest_table_crud(
                 (204, "No Content", serde_json::Value::Null, None, build_pref_applied(Some("return=minimal")))
             } else if is_single_object && returned_rows.len() == 1 {
                 (201, "Created", returned_rows.into_iter().next().unwrap(), None, build_pref_applied(Some("return=representation")))
-            } else if !returned_rows.is_empty() {
+            } else if !returned_rows.is_empty() && (!is_v1_rest || pref_str.contains("return=representation")) {
                 (201, "Created", serde_json::Value::Array(returned_rows), None, build_pref_applied(Some("return=representation")))
             } else {
                 (
@@ -2868,6 +3124,8 @@ async fn handle_rest_table_crud(
                         (204, "No Content", serde_json::Value::Null, None, build_pref_applied(Some("return=minimal")))
                     } else if is_single_object && json_rows.len() == 1 {
                         (200, "OK", json_rows.into_iter().next().unwrap(), None, build_pref_applied(Some("return=representation")))
+                    } else if is_v1_rest && !pref_str.contains("return=representation") {
+                        (200, "OK", serde_json::json!({ "status": "ok", "modified": json_rows.len() }), None, build_pref_applied(None))
                     } else {
                         (200, "OK", serde_json::Value::Array(json_rows), None, build_pref_applied(Some("return=representation")))
                     }
@@ -2919,6 +3177,8 @@ async fn handle_rest_table_crud(
                         (204, "No Content", serde_json::Value::Null, None, build_pref_applied(Some("return=minimal")))
                     } else if is_single_object && json_rows.len() == 1 {
                         (200, "OK", json_rows.into_iter().next().unwrap(), None, build_pref_applied(Some("return=representation")))
+                    } else if is_v1_rest && !pref_str.contains("return=representation") {
+                        (200, "OK", serde_json::json!({ "status": "ok", "deleted": json_rows.len() }), None, build_pref_applied(None))
                     } else {
                         (200, "OK", serde_json::Value::Array(json_rows), None, build_pref_applied(Some("return=representation")))
                     }

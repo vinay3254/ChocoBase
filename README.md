@@ -1,5 +1,8 @@
 # ChocoBase 🍫
 
+> Development checkpoint: ChocoBase uses a custom Rust engine. Full Supabase/PostgreSQL parity is incomplete. See [verified capabilities and limits](docs/verified-checkpoint.md) for current independent test evidence and runtime restrictions.
+
+
 > **The Modern, Open-Source, Embedded & Distributed Supabase Alternative.**  
 > Built from the ground up in 100% pure, safe Rust.
 
