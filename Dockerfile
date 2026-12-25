@@ -12,7 +12,7 @@ RUN if [ -f frontend/package.json ]; then \
     fi
 
 # Stage 2: Build ChocoBase Server Daemon (dbengine / chocod)
-FROM rust:1.85-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /usr/src/chocobase
 COPY . .
