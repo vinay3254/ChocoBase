@@ -1,13 +1,27 @@
-# Multi-stage Docker build for ChocoBase Server Daemon (dbengine / chocod)
-FROM rust:1.80-slim-bullseye AS builder
+# Stage 1: Build ChocoBase Studio frontend (uses submodule if present, else prebuilt frontend-dist)
+FROM node:22-slim AS frontend-builder
+
+WORKDIR /usr/src/chocobase
+COPY frontend ./frontend
+COPY frontend-dist ./frontend-dist
+
+RUN if [ -f frontend/package.json ]; then \
+      cd frontend && npm ci && npm run build; \
+    else \
+      mkdir -p frontend/dist && cp -r frontend-dist/. frontend/dist/; \
+    fi
+
+# Stage 2: Build ChocoBase Server Daemon (dbengine / chocod)
+FROM rust:1.85-slim-bookworm AS builder
 
 WORKDIR /usr/src/chocobase
 COPY . .
+COPY --from=frontend-builder /usr/src/chocobase/frontend/dist ./frontend/dist
 
 RUN cargo build --release --bin dbengine
 
-# Minimal runtime image
-FROM debian:bullseye-slim
+# Stage 3: Minimal runtime image
+FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
@@ -26,6 +40,6 @@ USER chocobase:chocobase
 EXPOSE 5433 8080
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
-  CMD curl -f http://localhost:8080/v1/health || exit 1
+  CMD sh -c 'curl -f "http://localhost:${PORT:-8080}/v1/health"' || exit 1
 
-ENTRYPOINT ["/app/dbengine", "server", "0.0.0.0:8080", "/data/chocobase.db"]
+ENTRYPOINT ["sh", "-c", "exec /app/dbengine server \"0.0.0.0:${PORT:-8080}\" /data/chocobase.db"]
